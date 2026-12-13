@@ -162,9 +162,21 @@ def load(date: str) -> dict | None:
     return json.loads(base.read_text(svc, fid)) if fid else None
 
 
+def busy(job: dict, hours: float = 2.0) -> bool:
+    """Wird der Auftrag gerade von einem anderen Lauf fertiggestellt (Status „in_arbeit“, jünger als `hours`)?"""
+    if job.get("status") != "in_arbeit":
+        return False
+    try:
+        t = datetime.fromisoformat(job.get("status_time", ""))
+    except ValueError:
+        return True
+    return (datetime.now(BERLIN) - t).total_seconds() < hours * 3600
+
+
 def set_status(job: dict, status: str) -> None:
     base, svc = _svc()
     job["status"] = status
+    job["status_time"] = datetime.now(BERLIN).isoformat(timespec="seconds")
     base.write_text(svc, "auftrag.json", json.dumps(job, indent=2, ensure_ascii=False), job["folder_id"])
 
 

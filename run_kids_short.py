@@ -107,6 +107,9 @@ def main() -> int:
     try:
         if args.resume_gemini:
             gem_job = gemini_job.load(today)
+            if gem_job and gemini_job.busy(gem_job):
+                log("Gemini-Auftrag wird schon von einem anderen Lauf fertiggestellt – nichts zu tun")
+                gem_job = None
             if not gem_job or gem_job.get("status") in ("abgeschlossen",):
                 log("Kein offener Gemini-Auftrag für heute – nichts zu tun")
                 result.update(status="nichts_zu_tun")
@@ -118,6 +121,7 @@ def main() -> int:
                 result.update(status="wartet_auf_gemini", gemini=gem_job.get("drive_path"))
                 (out / "result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
                 return 7
+            gemini_job.set_status(gem_job, "in_arbeit")      # Sperre gegen einen zweiten gleichzeitigen Lauf
             gemini_job.fetch(gem_job, out, log=log)
             args.gemini = True
         # 1) Bisherige Titel (keine Wiederholung)
@@ -226,6 +230,7 @@ def main() -> int:
                 if not gemini_job.wait(gem_job, args.gemini_wait, log=log):
                     raise GeminiPending(f"Gemini-Dateien nicht innerhalb von {args.gemini_wait:.0f} Min. geliefert "
                                         f"(PC aus oder Fehler: {gemini_job.pc_status(gem_job)[:160] or 'kein Status'})")
+                gemini_job.set_status(gem_job, "in_arbeit")  # Sperre: ein Fortsetzungslauf macht jetzt nichts mehr
                 gemini_job.fetch(gem_job, out, log=log)
             sheet = Image.open(out / "character_sheet.png").convert("RGB")
             kf1 = Image.open(out / "keyframe_1.png").convert("RGB")
