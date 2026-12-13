@@ -12,7 +12,14 @@
 
 Ergebnis: <out>/result.json (url, video_id, story, Kosten, QC), <out>/short.mp4, <out>/thumbnail.jpg,
 <out>/contact_sheet.jpg (Prüfbild), <out>/costs.json, <out>/story.json.
-Exit-Code 0 = fertig, 2 = Budget überschritten (nichts hochgeladen), 1 = anderer Fehler.
+Exit-Code 0 = fertig, 2 = Budget überschritten (nichts hochgeladen), 1 = anderer Fehler,
+7 = wartet auf Gemini (PC), 8 = --resume-gemini: kein offener Auftrag / heute schon fertig.
+
+Gemini-Weg (Rolf 13.12.2026): Reicht das fal.ai-Guthaben nicht mehr für ein Video (Abfrage zu Beginn, sonst Fehler
+„Exhausted balance“ beim Video-Aufruf), entstehen Bilder und Videos über Rolfs Gemini-Konto in Chrome auf seinem PC
+(kids/gemini_job.py + geplante Aufgabe „Giggle Meadow Gemini (PC)“). Der Lauf wartet bis --gemini-wait Minuten auf
+die Dateien; kommen sie später, setzt `python run_kids_short.py --resume-gemini --publish-local 09:00` fort.
+  python run_kids_short.py --gemini --publish-local 09:00   # Gemini-Weg erzwingen (Test)
 """
 import argparse
 import json
@@ -26,7 +33,7 @@ from zoneinfo import ZoneInfo
 import kids  # noqa: F401  – zuerst: installiert fehlende Pakete in genau dieses Python nach (kids/__init__.py)
 from PIL import Image
 
-from kids import config, costs, drive, fal, gemini, history, mail, render, review, sfx_library, social, story as story_mod, veo
+from kids import config, costs, drive, fal, gemini, gemini_job, history, mail, render, review, sfx_library, social, story as story_mod, veo
 from kids import youtube as yt
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -47,6 +54,10 @@ def dry_clip(out: Path, color: str, seconds: int = 8) -> Path:
     return out
 
 
+class GeminiPending(RuntimeError):
+    """Der PC hat die Gemini-Dateien (noch) nicht geliefert – später mit --resume-gemini fortsetzen."""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=None)
@@ -63,6 +74,10 @@ def main() -> int:
     ap.add_argument("--story-only", action="store_true", help="nur Story schreiben + prüfen (fast kostenlos)")
     ap.add_argument("--no-drive", action="store_true", help="nicht in Google Drive ablegen (Standard: ablegen)")
     ap.add_argument("--no-social", action="store_true", help="keine Instagram/TikTok-Posts über Metricool")
+    ap.add_argument("--gemini", action="store_true", help="Gemini-Weg erzwingen (Bilder + Videos über Chrome/PC)")
+    ap.add_argument("--resume-gemini", action="store_true", help="offenen Gemini-Auftrag von heute fortsetzen")
+    ap.add_argument("--gemini-wait", type=float, default=float(__import__("os").environ.get("KIDS_GEMINI_WAIT_MIN", "150")),
+                    help="Minuten, die auf die Gemini-Dateien vom PC gewartet wird")
     args = ap.parse_args()
 
     today = datetime.now(BERLIN).strftime("%Y-%m-%d")
@@ -88,10 +103,26 @@ def main() -> int:
     if est["usd"] > config.BUDGET_USD:
         result["warnings"].append("Voranschlag über Budget – Lauf kann vorzeitig abbrechen")
 
+    gem_job: dict | None = None
     try:
+        if args.resume_gemini:
+            gem_job = gemini_job.load(today)
+            if not gem_job or gem_job.get("status") in ("abgeschlossen",):
+                log("Kein offener Gemini-Auftrag für heute – nichts zu tun")
+                result.update(status="nichts_zu_tun")
+                (out / "result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+                return 8
+            ok, sz = gemini_job.ready(gem_job)
+            if not ok:
+                log(f"Gemini-Dateien noch nicht vollständig ({sz}) – später erneut")
+                result.update(status="wartet_auf_gemini", gemini=gem_job.get("drive_path"))
+                (out / "result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+                return 7
+            gemini_job.fetch(gem_job, out, log=log)
+            args.gemini = True
         # 1) Bisherige Titel (keine Wiederholung)
         used: list[str] = []
-        if not args.dry_run:
+        if not args.dry_run and not args.resume_gemini:
             try:
                 used = yt.uploaded_titles()
                 log(f"{len(used)} bisherige Uploads gelesen")
@@ -99,7 +130,9 @@ def main() -> int:
                 result["warnings"].append(f"Upload-Liste nicht lesbar: {e}")
 
         # 2) Story: neues Tier × neuer Lehrinhalt, strenge Prüfung vor dem Dreh (kids/story.py)
-        if args.dry_run:
+        if args.resume_gemini:
+            st = json.loads((out / "story.json").read_text())
+        elif args.dry_run:
             st = json.loads((config.ROOT / "kids" / "example_story.json").read_text())
             if args.theme:
                 st["theme"] = args.theme
@@ -121,8 +154,27 @@ def main() -> int:
             log(costs.report())
             raise SystemExit(0)
 
+        # 2b) Gemini-Weg? (fal.ai-Guthaben reicht nicht mehr für ein Video → Bilder UND Videos über Rolfs Gemini)
+        video_key = f"kling_sec_{config.KLING_TIER}" + ("_audio" if config.KLING_AUDIO else "")
+        if not args.gemini and not args.dry_run and config.VIDEO_PROVIDER == "kling":
+            bal = fal.balance_usd()
+            if bal is not None:
+                result["fal_balance_usd"] = bal
+                log(f"fal.ai-Guthaben: {bal:.2f} $")
+                if bal < costs.price(video_key, 15) + 0.05:
+                    args.gemini = True
+                    result["warnings"].append(f"fal.ai-Guthaben {bal:.2f} $ reicht nicht für ein Video – Bilder und "
+                                              f"Videos entstehen heute über Gemini (Chrome auf Rolfs PC)")
+                    log("fal.ai-Guthaben aufgebraucht → Gemini-Weg (Bilder + Videos über Chrome auf dem PC)")
+            else:
+                log("fal.ai-Guthaben nicht abfragbar – entscheidet der Video-Aufruf")
+        if args.gemini:
+            result["video_route"] = "gemini (Chrome, Rolfs Konto)"
+
         # 3) Bilder: Charakter-Sheet, Keyframe 1, Thumbnail
-        if args.dry_run:
+        if args.gemini:
+            sheet = kf1 = thumb_art = None    # kommen vom PC (Nano Banana in Chrome), siehe unten
+        elif args.dry_run:
             sheet = Image.new("RGB", (1024, 1024), (240, 220, 180))
             kf1 = Image.new("RGB", (1080, 1920), (180, 220, 255))
             thumb_art = kf1
@@ -132,21 +184,25 @@ def main() -> int:
                                out=out / "keyframe_1.png")
             thumb_art = gemini.image(story_mod.thumbnail_prompt(st), aspect="9:16", pro=True, references=[sheet, kf1],
                                      out=out / "thumbnail_art.png")
-        render.make_thumbnail(thumb_art, out / "thumbnail.jpg")
-        log("Charakter-Sheet, Keyframe und Thumbnail fertig")
+        if thumb_art is not None:
+            render.make_thumbnail(thumb_art, out / "thumbnail.jpg")
+            log("Charakter-Sheet, Keyframe und Thumbnail fertig")
 
         # 4)–6b) Video erzeugen → schneiden → prüfen, mit Neuversuch (gleiche Story, neues Video).
         # Vorgabe Rolf (07.10.2026): JEDEN Tag ein Short. Besteht kein Versuch die Videoprüfung, wird trotzdem das
         # beste Video veröffentlicht (mit klarer Warnung im Report) statt gar keins.
-        kling = config.VIDEO_PROVIDER == "kling" and not args.dry_run
+        kling = config.VIDEO_PROVIDER == "kling" and not args.dry_run and not args.gemini
         result["veo_model"] = (f"kling-3.0-{config.KLING_TIER} (fal.ai)" if kling
-                               else ("dry-run" if args.dry_run else ""))
+                               else ("gemini-app (Chrome)" if args.gemini else ("dry-run" if args.dry_run else "")))
 
         # Musikbett einmal vorab (unabhängig vom Video, wird für jeden Versuch wiederverwendet)
         music = None
         if not args.no_music:
             music = out / "music.mp3"
-            if args.dry_run:
+            if args.resume_gemini:
+                if not music.exists() or music.stat().st_size < 10_000:
+                    music = None
+            elif args.dry_run:
                 import subprocess
                 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
                                 "-i", "sine=frequency=660:duration=16", "-c:a", "libmp3lame", str(music)], check=True)
@@ -158,6 +214,28 @@ def main() -> int:
                 except Exception as e:  # noqa: BLE001
                     result["warnings"].append(f"Musikbett übersprungen: {str(e)[:120]}")
                     music = None
+
+        def gemini_files(need_images: bool) -> None:
+            """Gemini-Auftrag anlegen (falls noch keiner), auf den PC warten, Dateien nach `out` holen."""
+            nonlocal gem_job, sheet, kf1, thumb_art
+            if gem_job is None:
+                gem_job = gemini_job.create(out, st, today, images=need_images, publish_local=args.publish_local,
+                                            log=log)
+                result["gemini"] = gem_job["drive_path"]
+                log(f"Warte bis zu {args.gemini_wait:.0f} Min. auf den PC (Gemini in Chrome) …")
+                if not gemini_job.wait(gem_job, args.gemini_wait, log=log):
+                    raise GeminiPending(f"Gemini-Dateien nicht innerhalb von {args.gemini_wait:.0f} Min. geliefert "
+                                        f"(PC aus oder Fehler: {gemini_job.pc_status(gem_job)[:160] or 'kein Status'})")
+                gemini_job.fetch(gem_job, out, log=log)
+            sheet = Image.open(out / "character_sheet.png").convert("RGB")
+            kf1 = Image.open(out / "keyframe_1.png").convert("RGB")
+            ta = out / "thumbnail_art.png"
+            thumb_art = Image.open(ta).convert("RGB") if ta.exists() and ta.stat().st_size > 20_000 else kf1
+            if not (out / "thumbnail.jpg").exists():
+                render.make_thumbnail(thumb_art, out / "thumbnail.jpg")
+
+        if args.gemini:
+            gemini_files(need_images=True)
 
         def produce(d: Path) -> dict:
             """Ein kompletter Video-Versuch im Ordner d: Clip → Ton → Schnitt → QC → Prüfbild → Videoprüfung."""
@@ -186,6 +264,10 @@ def main() -> int:
                 sfx = [(f, t) for f, t in sfx if f]
                 if not sfx:
                     result["warnings"].append("keine Geräusche aus der Bibliothek gewählt – nur Musik")
+            elif args.gemini:
+                gemini_job.trim_clip(out / "clip_1.mp4", d / "clip_1_cut.mp4")
+                c1, c2 = d / "clip_1_cut.mp4", out / "clip_2.mp4"
+                log("Gemini-Clips übernommen (Clip 1 auf 7,9 s gekürzt)")
             elif args.dry_run:
                 dry_clip(c1, "skyblue")
                 dry_clip(c2, "pink")
@@ -240,7 +322,6 @@ def main() -> int:
             return {"dir": d, "final": final, "qc": q, "review": rv}
 
         attempts_max = max(1, config.VIDEO_ATTEMPTS) if kling else 1
-        video_key = f"kling_sec_{config.KLING_TIER}" + ("_audio" if config.KLING_AUDIO else "")
         tried: list[dict] = []
         last_err: Exception | None = None
         for n in range(1, attempts_max + 1):
@@ -255,6 +336,17 @@ def main() -> int:
                 log(f"Video-Versuch {n} von {attempts_max} (gleiche Story, neues Video)")
             try:
                 a = produce(out if n == 1 else out / f"versuch_{n}")
+            except fal.BalanceExhausted as e:
+                # Guthaben mitten im Lauf leer: Bilder sind schon da – Startbild 2 und beide Videos macht der PC
+                log(f"{e} → Gemini-Weg (Videos über Chrome auf dem PC)")
+                result["warnings"].append("fal.ai-Guthaben aufgebraucht – Videos entstehen über Gemini (Chrome/PC)")
+                args.gemini, kling = True, False
+                result["video_route"] = "gemini (Chrome, Rolfs Konto)"
+                result["veo_model"] = "gemini-app (Chrome)"
+                gemini_files(need_images=False)
+                a = produce(out)
+                tried.append(a)
+                break
             except costs.BudgetExceeded:
                 if tried:
                     break
@@ -265,7 +357,7 @@ def main() -> int:
                 result["warnings"].append(f"Video-Versuch {n} fehlgeschlagen: {str(e)[:160]}")
                 continue
             tried.append(a)
-            if a["review"]["passed"]:
+            if a["review"]["passed"] or args.gemini:
                 break
             crit = a["review"].get("scores", {}).get("critical", 0)
             if n < attempts_max and crit < config.VIDEO_RETRY_MIN_CRITICAL:
@@ -333,6 +425,11 @@ def main() -> int:
             else:
                 result["published_at_local"] = datetime.now(BERLIN).strftime("%d.%m.%Y %H:%M")
             log(f"Hochgeladen: {result['url']} ({result['privacy']})")
+            if gem_job:
+                try:
+                    gemini_job.set_status(gem_job, "abgeschlossen")
+                except Exception as e:  # noqa: BLE001
+                    result["warnings"].append(f"Gemini-Auftrag nicht abgeschlossen markiert: {str(e)[:100]}")
             try:
                 history.add(history.entry_from_story(st, today, "published", vid))
             except Exception as e:  # noqa: BLE001
@@ -381,8 +478,14 @@ def main() -> int:
                         result["warnings"].append(f"Social-Plan nicht in Drive abgelegt: {str(e)[:120]}")
                 except Exception as e:  # noqa: BLE001
                     result["warnings"].append(f"Social-Plan fehlgeschlagen: {str(e)[:160]}")
+        if gem_job and result.get("drive"):
+            gemini_job.trash(gem_job)      # genutzte Dateien liegen jetzt im normalen Short-Ordner
         result["status"] = "ok"
         rc = 0
+    except GeminiPending as e:
+        result.update({"status": "wartet_auf_gemini", "error": str(e)})
+        log(f"WARTET: {e}")
+        rc = 7
     except costs.BudgetExceeded as e:
         result.update({"status": "budget_exceeded", "error": str(e)})
         log(f"ABBRUCH: {e}")

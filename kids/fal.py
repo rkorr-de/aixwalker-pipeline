@@ -31,9 +31,40 @@ def _data_uri(img: Image.Image) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+class BalanceExhausted(RuntimeError):
+    """fal.ai-Guthaben aufgebraucht (HTTP 402/403 „User is locked. Reason: Exhausted balance“ bzw. „TOP_UP“).
+    Rolf 13.12.2026: dann NICHT mehr mit fal.ai arbeiten, sondern Gemini im Browser (kids/gemini_job.py)."""
+
+
+def _is_exhausted(status: int, text: str) -> bool:
+    t = text.lower()
+    return status in (402, 403) and any(k in t for k in ("exhausted", "balance", "top_up", "top up", "locked"))
+
+
+def balance_usd() -> float | None:
+    """Aktuelles fal.ai-Guthaben in USD (GET https://api.fal.ai/v1/account/billing?expand=credits).
+    None = nicht abfragbar (Schlüssel ohne Recht billing:usage:read, Netzfehler) – dann entscheidet der erste
+    Video-Aufruf (BalanceExhausted)."""
+    import os
+    if not os.environ.get("FAL_KEY"):
+        return None
+    try:
+        r = requests.get("https://api.fal.ai/v1/account/billing", params={"expand": "credits"},
+                         headers=_headers(), timeout=30)
+        if r.status_code >= 400:
+            return None
+        cr = (r.json() or {}).get("credits") or {}
+        bal = cr.get("current_balance")
+        return float(bal) if bal is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def run(app: str, args: dict, timeout_s: int = 1500, poll_s: int = 8) -> dict:
     """Auftrag an die fal-Warteschlange, warten, Ergebnis-JSON zurück."""
     r = requests.post(f"{QUEUE}/{app}", headers=_headers(), json=args, timeout=120)
+    if _is_exhausted(r.status_code, r.text):
+        raise BalanceExhausted(f"fal.ai-Guthaben aufgebraucht: HTTP {r.status_code}: {r.text[:300]}")
     if r.status_code >= 400:
         raise RuntimeError(f"fal {app}: HTTP {r.status_code}: {r.text[:400]}")
     sub = r.json()
