@@ -74,9 +74,8 @@ mit Kling 3.0 Pro über fal.ai inkl. synchronem Kling-Ton** (`FAL_KEY`; seit 18.
 (schwere Fehler wie verschwindende Gegenstände, falsche Gliedmaßen, unmögliche Physik, echte Wörter → kein Upload), Thumbnail, Upload als „für Kinder“ mit geplanter
 Veröffentlichung um 09:00 Uhr Berlin, und legt den kompletten Short-Ordner (Video, Thumbnail, Story, Kosten,
 Quellclips) in Google Drive unter **„Giggle Meadow Shorts/<Datum – Titel>“** ab (`DRIVE_REFRESH_TOKEN`). Normale Kosten ca. 3,30 $ je Short (davon 2,52 $ für das Kling-Video mit Ton). Harte Budgetgrenze: `KIDS_BUDGET_USD` (Standard 10 $) – bei
-Überschreitung bricht es ab (Exit-Code 2) und lädt nichts hoch. Fehler „fal … HTTP 403/402“ oder „insufficient
-balance“ = fal.ai-Guthaben leer → Fehlermail mit dem Hinweis „Bitte bei fal.ai Guthaben aufladen
-(https://fal.ai/dashboard/billing)“.
+Überschreitung bricht es ab (Exit-Code 2) und lädt nichts hoch. Ist das fal.ai-Guthaben leer, wechselt das Skript
+SELBST auf den Gemini-Weg (Schritt 2b) – das ist kein Fehler.
 
 **Oberste Regel (Rolf, 07.10.2026; seit 16.10.2026 wöchentlich): Jeden Sonntag muss ein Short online gehen.** Das Skript ist darauf gebaut:
 - Besteht keine Story die Story-Prüfung, nimmt es die beste Fassung (kein Abbruch).
@@ -91,9 +90,37 @@ steht der Grund unter `warnings`; dann `python -m kids.drive build/kids/<Datum>`
 `ok` (oder der Befehl ist abgebrochen): Grund im Log lesen (`build/kids/run.log`, letzte 40 Zeilen) und **einmal**
 erneut starten, diesmal mit erhöhtem Tagesbudget, weil der Kostenzähler des Tages weiterläuft:
 `KIDS_BUDGET_USD=15 python run_kids_short.py --publish-local 09:00 2>&1 | tee build/kids/run2.log`.
-Ausnahmen, bei denen ein Neustart nichts bringt (dann direkt Fehlermail): fal.ai-Guthaben leer (HTTP 402/403,
-„insufficient balance“), YouTube-Token abgelaufen (`invalid_grant`), Kanal falsch. Scheitert auch der Neustart:
+Ausnahmen, bei denen ein Neustart nichts bringt (dann direkt Fehlermail): YouTube-Token abgelaufen (`invalid_grant`),
+Kanal falsch. (fal.ai-Guthaben leer ist KEINE Ausnahme mehr → Gemini-Weg, Schritt 2b.) Scheitert auch der Neustart:
 Fehlermail (Schritt 5) mit dem genauen Grund aus dem Log, fertig.
+
+## Schritt 2b – Gemini-Weg, wenn das fal.ai-Guthaben aufgebraucht ist (Rolf 13.12.2026)
+
+Rolf: „Wenn das Budget von fal.ai aufgebraucht ist, wird nicht mehr mit fal.ai gearbeitet.“ Das Skript prüft zu
+Beginn das Guthaben (`fal.balance_usd()`); reicht es nicht für ein Video (2,52 $), oder meldet fal.ai beim Video
+„Exhausted balance“, entstehen **Bilder (Nano Banana) und Videos über Rolfs normales Gemini-Konto in Chrome auf
+seinem PC**. Ablauf, alles automatisch:
+
+1. Das Skript legt in Drive `Giggle Meadow Shorts/_gemini_auftrag/<Datum>/` an: `auftrag.json` (Schritte mit Prompts),
+   `story.json`, `music.mp3` und je Zieldatei einen PLATZHALTER (11 Bytes). Log: „Gemini-Auftrag angelegt“.
+2. Die geplante Aufgabe **„Giggle Meadow Gemini (PC)“** (sonntags 07:40 und stündlich bis 21:40, auf Rolfs PC) erzeugt
+   die Dateien in Chrome und überschreibt die Platzhalter auf `G:\Meine Ablage\Giggle Meadow Shorts\_gemini_auftrag\<Datum>\`.
+   Danach startet sie diese Aufgabe hier neu mit dem Zusatz „GEMINI-DATEIEN FERTIG“.
+3. Das Skript wartet bis zu 150 Minuten (`--gemini-wait`) und macht dann normal weiter (Schnitt aus zwei 10-s-Clips
+   auf 15 s, Videoprüfung, Upload, Drive, Social-Plan). Der Lauf dauert in diesem Fall entsprechend länger – das Log
+   weiter abfragen, nicht abbrechen.
+4. **Exit-Code 7 / status `wartet_auf_gemini`** (PC aus oder noch nicht fertig): KEIN Neustart, KEINE Fehlermail.
+   Kurze Mail „[Kids-Short] <Datum> – wartet auf Gemini (PC)“ mit dem Satz „Der Short entsteht, sobald der PC an ist –
+   kein Handeln nötig.“ und Sitzung beenden. Ein späterer Lauf (PC-Aufgabe oder Abend-Lauf 19:25) setzt fort.
+
+**Fortsetzungslauf** (diese Aufgabe startet mit „GEMINI-DATEIEN FERTIG“ oder es ist ein Sonntag nach 10:00 Uhr und
+für heute ist noch kein Short online): Vorbereitung wie Schritt 1, dann
+`mkdir -p build/kids && nohup python run_kids_short.py --resume-gemini --publish-local 09:00 > build/kids/run_resume.log 2>&1 &`
+und das Log abfragen. Exit 8 = kein offener Auftrag bzw. heute schon fertig → still beenden (keine Mail). Exit 7 =
+Dateien noch nicht vollständig → still beenden. Exit 0 → weiter mit Schritt 3, 4 (der Short ist dann sofort
+öffentlich), 4b, 4d (Social-Zeiten, die schon vorbei sind, auf jetzt + 15 Minuten setzen) und 5.
+NIE einen zweiten Short für denselben Tag erzeugen: Gibt es für heute schon einen Upload (`result.json` mit `url`
+oder `python -m kids.youtube` zeigt den heutigen Titel), nichts neu starten.
 
 ## Schritt 3 – Sichtprüfung (Pflicht, bevor es öffentlich wird)
 
